@@ -10,3 +10,4 @@ th.today.weekend .dnum{color:#e8f1f5}
 .financial-core:has(.financial-controls) p.muted{font-size:12px}.financial-core .financial-controls{margin:0}.financial-core .financial-controls>summary{color:var(--accent)}
 .financial-negative{border-color:#e47782}.financial-negative span{color:var(--expense)}
 .balance-calendar-row td{background:#153c40;color:#b4f3eb;font-weight:700}.balance-calendar-row.closing td{background:#175153;color:#e0fffa}.balance-calendar-row td.sticky{z-index:2;background:#153c40}.balance-calendar-row.closing td.sticky{background:#175153}.balance-calendar-row td.weekend{background:#1c2e41!important}.balance-calendar-row td.negative-balance{color:var(--expense)}
+.notice{display:flex;align-items:center;justify-content:space-between;gap:12px;border:1px solid #1a5560;border-radius:10px;background:#103a3a;color:#c9f5ee;padding:12px 14px;margin:0 0 14px}

@@ -1,18 +1,87 @@
 import express, {type Request, type Response, type NextFunction} from 'express';
 import pg from 'pg';
-import {randomUUID, randomBytes, createHash, scryptSync, timingSafeEqual} from 'node:crypto';
+import {randomUUID, randomBytes, createHash, scrypt as scryptCallback, timingSafeEqual} from 'node:crypto';
 const pool = new pg.Pool({connectionString:process.env.DATABASE_URL});
+// Without a listener, a lost idle connection (for example a database restart) terminates the process.
+pool.on('error',error=>console.error('Idle database connection lost:',error.message));
 const app=express(); app.disable('x-powered-by'); app.use(express.json({limit:'32kb'}));
 const origin=process.env.APP_ORIGIN!;
 app.use((req,res,next)=>{if(['POST','PUT','PATCH','DELETE'].includes(req.method)&&req.headers.origin!==origin){res.status(403).json({error:'Недопустимый источник запроса'});return;}next();});
 const hash=(x:string)=>createHash('sha256').update(x).digest('hex');
-const pwHash=(pw:string)=>{const salt=randomBytes(16).toString('hex');return `${salt}:${scryptSync(pw,salt,64).toString('hex')}`};
-const pwCheck=(pw:string,stored:string)=>{const [salt,hex]=stored.split(':');if(!salt||!hex)return false;const a=scryptSync(pw,salt,64),b=Buffer.from(hex,'hex');return a.length===b.length&&timingSafeEqual(a,b)};
-async function bootstrap(){const login=process.env.ADMIN_LOGIN!,password=process.env.ADMIN_PASSWORD!;if(!login||!password||password.length<16)throw Error('Set ADMIN_LOGIN and ADMIN_PASSWORD (>=16 chars)');await pool.query('INSERT INTO users(id,login,password_hash,role) VALUES($1,$2,$3,$4) ON CONFLICT(login) DO NOTHING',[randomUUID(),login,pwHash(password),'admin']);}
+// Asynchronous on purpose: a password check must not block other requests.
+const scrypt=(pw:string,salt:string)=>new Promise<Buffer>((resolve,reject)=>scryptCallback(pw,salt,64,(error,key)=>error?reject(error):resolve(key)));
+const pwHash=async(pw:string)=>{const salt=randomBytes(16).toString('hex');return `${salt}:${(await scrypt(pw,salt)).toString('hex')}`};
+const pwCheck=async(pw:string,stored:string)=>{const [salt,hex]=stored.split(':');if(!salt||!hex)return false;const a=await scrypt(pw,salt),b=Buffer.from(hex,'hex');return a.length===b.length&&timingSafeEqual(a,b)};
+// Unknown logins are checked against this hash so that response time does not reveal which logins exist.
+const unknownUserHash=pwHash(randomBytes(32).toString('hex'));
+async function bootstrap(){const login=process.env.ADMIN_LOGIN!,password=process.env.ADMIN_PASSWORD!;if(!login||!password||password.length<16)throw Error('Set ADMIN_LOGIN and ADMIN_PASSWORD (>=16 chars)');await pool.query('INSERT INTO users(id,login,password_hash,role) VALUES($1,$2,$3,$4) ON CONFLICT(login) DO NOTHING',[randomUUID(),login,await pwHash(password),'admin']);}
 type Authed=Request & {userId:string;role:string};
 async function auth(req:Request,res:Response,next:NextFunction){try{const token=/cfin_session=([^;]+)/.exec(req.headers.cookie||'')?.[1];if(!token){res.status(401).json({error:'Требуется вход'});return;}const {rows}=await pool.query('SELECT u.id,u.role FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1 AND s.expires_at>now()',[hash(token)]);if(!rows.length){res.status(401).json({error:'Сессия истекла'});return;}(req as Authed).userId=rows[0].id;(req as Authed).role=rows[0].role;next();}catch(e){next(e)}}
 app.get('/api/health',(_req,res)=>res.json({ok:true}));
-app.post('/api/auth/login',async(req,res,next)=>{try{const {login,password}=req.body;if(typeof login!=='string'||typeof password!=='string'){res.status(400).json({error:'Укажите логин и пароль'});return;}const {rows}=await pool.query('SELECT * FROM users WHERE login=$1',[login]);if(!rows.length||!pwCheck(password,rows[0].password_hash)){res.status(401).json({error:'Неверный логин или пароль'});return;}const token=randomBytes(32).toString('hex');await pool.query("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES($1,$2,now()+interval '12 hours')",[hash(token),rows[0].id]);res.setHeader('Set-Cookie',`cfin_session=${token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200`);res.json({login:rows[0].login,role:rows[0].role});}catch(e){next(e)}});
+// Password attempts are limited per login. The client address is not used: behind two proxies
+// it cannot be trusted. State is in memory because the API runs as a single process.
+const MAX_ATTEMPTS=10,ATTEMPT_WINDOW_MS=5*60_000,MAX_TRACKED_LOGINS=10_000,MAX_PARALLEL_CHECKS=8;
+const attempts=new Map<string,{count:number;resetAt:number}>();
+let activeChecks=0;
+/** Verifies a password under the shared limits; 'limited' means that no check was made. */
+async function verifyPassword(login:string,password:string,stored:string|undefined):Promise<'ok'|'wrong'|'limited'>{
+  const key=hash(login),now=Date.now();
+  if(attempts.size>=MAX_TRACKED_LOGINS)for(const [k,v] of attempts)if(v.resetAt<=now)attempts.delete(k);
+  let state=attempts.get(key);
+  if(!state||state.resetAt<=now){
+    if(!state&&attempts.size>=MAX_TRACKED_LOGINS)return 'limited';
+    state={count:0,resetAt:now+ATTEMPT_WINDOW_MS};attempts.set(key,state);
+  }
+  if(state.count>=MAX_ATTEMPTS||activeChecks>=MAX_PARALLEL_CHECKS)return 'limited';
+  // Counted before the check, so parallel guesses cannot slip past the limit.
+  state.count++;activeChecks++;
+  try{
+    const matches=await pwCheck(password,stored??await unknownUserHash);
+    if(!matches||stored===undefined)return 'wrong';
+    attempts.delete(key);return 'ok';
+  }finally{activeChecks--}
+}
+const tooManyAttempts=(res:Response)=>{res.setHeader('Retry-After',String(ATTEMPT_WINDOW_MS/1000));res.status(429).json({error:'Слишком много попыток. Повторите через 5 минут.'})};
+const passwordInput=(x:unknown):x is string=>typeof x==='string'&&x.length>0&&x.length<=200;
+app.post('/api/auth/login',async(req,res,next)=>{
+  const {login,password}=req.body||{};
+  if(typeof login!=='string'||!login||login.length>200||!passwordInput(password)){res.status(400).json({error:'Укажите логин и пароль'});return}
+  try{
+    const user=(await pool.query('SELECT id,login,password_hash,role FROM users WHERE login=$1',[login])).rows[0];
+    const result=await verifyPassword(login,password,user?.password_hash);
+    if(result==='limited'){tooManyAttempts(res);return}
+    if(result==='wrong'){res.status(401).json({error:'Неверный логин или пароль'});return}
+    const token=randomBytes(32).toString('hex');
+    await pool.query('DELETE FROM sessions WHERE expires_at<=now()');
+    // The locked re-check stops a login that raced with a password change from getting a session.
+    const created=await pool.query("INSERT INTO sessions(token_hash,user_id,expires_at) SELECT $1,id,now()+interval '12 hours' FROM users WHERE id=$2 AND password_hash=$3 FOR SHARE",[hash(token),user.id,user.password_hash]);
+    if(!created.rowCount){res.status(401).json({error:'Неверный логин или пароль'});return}
+    res.setHeader('Set-Cookie',`cfin_session=${token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200`);
+    res.json({login:user.login,role:user.role});
+  }catch(e){next(e)}
+});
+app.post('/api/auth/password',auth,async(req,res,next)=>{
+  const {currentPassword,newPassword}=req.body||{},userId=(req as Authed).userId;
+  if(!passwordInput(currentPassword)||!passwordInput(newPassword)||newPassword.length<16){res.status(400).json({error:'Новый пароль должен содержать от 16 до 200 символов'});return}
+  if(currentPassword===newPassword){res.status(400).json({error:'Новый пароль совпадает с текущим'});return}
+  try{
+    const user=(await pool.query('SELECT login,password_hash FROM users WHERE id=$1',[userId])).rows[0];
+    const result=await verifyPassword(user.login,currentPassword,user.password_hash);
+    if(result==='limited'){tooManyAttempts(res);return}
+    // Not 401: the session itself is still valid.
+    if(result==='wrong'){res.status(400).json({error:'Текущий пароль указан неверно'});return}
+    const newHash=await pwHash(newPassword),current=hash(/cfin_session=([^;]+)/.exec(req.headers.cookie||'')![1]);
+    const client=await pool.connect();
+    try{
+      await client.query('BEGIN');
+      const changed=await client.query('UPDATE users SET password_hash=$1 WHERE id=$2 AND password_hash=$3',[newHash,userId,user.password_hash]);
+      if(!changed.rowCount){await client.query('ROLLBACK');res.status(409).json({error:'Пароль уже изменён. Войдите заново.'});return}
+      await client.query('DELETE FROM sessions WHERE user_id=$1 AND token_hash<>$2',[userId,current]);
+      await client.query('COMMIT');
+    }catch(e){await client.query('ROLLBACK').catch(()=>{});throw e}finally{client.release()}
+    res.json({ok:true});
+  }catch(e){next(e)}
+});
 app.post('/api/auth/logout',auth,async(req,res,next)=>{try{const token=/cfin_session=([^;]+)/.exec(req.headers.cookie||'')?.[1];if(token)await pool.query('DELETE FROM sessions WHERE token_hash=$1',[hash(token)]);res.setHeader('Set-Cookie','cfin_session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0');res.json({ok:true});}catch(e){next(e)}});
 app.get('/api/auth/me',auth,async(req,res)=>res.json({id:(req as Authed).userId,role:(req as Authed).role}));
 const uuid=(x:unknown)=>typeof x==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(x);
@@ -384,5 +453,7 @@ app.delete('/api/legacy-transfers/:id',auth,async(req,res,next)=>{
 });
 app.use((err:unknown,_req:Request,res:Response,_next:NextFunction)=>{if(err instanceof Error&&'constraint' in err&&err.constraint==='linked_transfer_entry_guard'){res.status(409).json({error:'Сначала отмените связь проверенного перевода'});return}if(err instanceof Error&&'constraint' in err&&['account_baseline_order_guard','account_first_activation_unique'].includes(String(err.constraint))){res.status(409).json({error:'Первая активация должна предшествовать остальным остаткам по счёту'});return}
   if(foreignKeyError(err)){res.status(400).json({error:'Связанный элемент не найден'});return}
+  // Body parser errors carry the raw body, which may contain a password: answer without logging them.
+  if(err instanceof Error&&'type' in err&&'status' in err&&Number(err.status)>=400&&Number(err.status)<500){res.status(Number(err.status)).json({error:'Некорректный запрос'});return}
   console.error(err);res.status(500).json({error:'Ошибка сервера'});});
-bootstrap().then(()=>app.listen(3000,'0.0.0.0',()=>console.log('CFin API ready'))).catch(e=>{console.error(e);process.exit(1)});
+bootstrap().then(()=>app.listen(Number(process.env.PORT)||3000,'0.0.0.0',()=>console.log('CFin API ready'))).catch(e=>{console.error(e);process.exit(1)});
