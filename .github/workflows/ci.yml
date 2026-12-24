@@ -1,0 +1,50 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server-snapshot/backend
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: cfin_test
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
+    env:
+      # Disposable databases inside this job only.
+      CFIN_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/cfin_test
+      CFIN_ISSUE4_TEST_PG_URL: postgres://postgres@127.0.0.1:5432/cfin_issue4_disposable
+      CFIN_ISSUE4_PG_APPROVED: 'yes'
+      CFIN_HTTP_TEST_PG_URL: postgres://postgres@127.0.0.1:5432/cfin_http_disposable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run build
+      - run: psql -h 127.0.0.1 -U postgres -c 'CREATE DATABASE cfin_issue4_disposable' -c 'CREATE DATABASE cfin_http_disposable'
+      - run: npm test
+      - run: npm audit --audit-level=high
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server-snapshot/frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run build
+      - run: npm audit --audit-level=high
