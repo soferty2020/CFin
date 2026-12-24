@@ -1,0 +1,10 @@
+#!/bin/sh
+# Forced command of the GitHub deploy key: the key can start cfin-deploy and nothing else.
+set -f
+case "${SSH_ORIGINAL_COMMAND:-}" in
+  check | deploy\ *) ;;
+  *) echo 'Only "check" and "deploy" are allowed.'; exit 2 ;;
+esac
+# Word splitting is intended; cfin-deploy validates every argument.
+# shellcheck disable=SC2086
+exec sudo -n /usr/local/sbin/cfin-deploy $SSH_ORIGINAL_COMMAND
