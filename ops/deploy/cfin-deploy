@@ -1,0 +1,294 @@
+#!/usr/bin/env bash
+# Release tool for the CFin production server. Installed root-owned by install.sh.
+#
+#   cfin-deploy check                    read-only report
+#   cfin-deploy deploy <sha> [migrate]   release a commit that is already in main
+#
+# Output goes to public GitHub Actions logs: never print secrets, data or raw database errors.
+set -Eeuo pipefail
+shopt -s inherit_errexit
+umask 077
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+ROOT=/srv/cfin
+STATE=/var/lib/cfin-deploy
+REPO=$STATE/repo.git
+URL=https://github.com/soferty2020/cfin
+WEB=http://127.0.0.1:3001
+MIN_FREE_MB=3000
+
+LOG=/dev/null
+STAGE=idle      # idle -> switching -> released; decides what cleanup has to undo
+SRC='' CLONE='' BACKUP='' OLD_API='' OLD_WEB=''
+
+say() { printf '%s\n' "$*" 2>/dev/null || true; printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$LOG"; }
+die() { say "STOP: $*"; exit 1; }
+
+compose() { docker compose --project-directory "$ROOT" -p cfin -f "$ROOT/docker-compose.yml" "$@"; }
+container() { compose ps -q "$1"; }
+sql() { docker exec -i "$1" psql -X -qAt -v ON_ERROR_STOP=1 -U cfin -d cfin "${@:2}"; }
+
+fetch_main() {
+  [ -d "$REPO" ] || git init -q --bare "$REPO"
+  git --git-dir="$REPO" fetch -q "$URL" '+refs/heads/main:refs/heads/main'
+}
+
+unpack() {
+  SRC=$(mktemp -d "$STATE/src.XXXXXX")
+  git --git-dir="$REPO" archive "$1" server-snapshot | tar -x -C "$SRC"
+  SRC_APP=$SRC/server-snapshot
+}
+
+# The release must not silently change ports, volumes or environment of the running stack.
+compose_matches() {
+  local live next
+  live=$(compose config --hash '*' | sort)
+  next=$(docker compose --project-directory "$ROOT" -p cfin -f "$SRC_APP/docker-compose.yml" config --hash '*' | sort)
+  [ -n "$live" ] && [ "$live" = "$next" ]
+}
+
+started_from_main_compose() {
+  local service id
+  for service in db api web; do
+    id=$(container "$service")
+    [ -n "$id" ] || return 1
+    [ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "$id")" = "$ROOT/docker-compose.yml" ] || return 1
+  done
+}
+
+applied_migrations() {
+  local db=$1
+  if [ "$(sql "$db" -c "SELECT to_regclass('public.cfin_migrations') IS NOT NULL")" = t ]; then
+    sql "$db" -c 'SELECT name FROM cfin_migrations ORDER BY name'
+    return
+  fi
+  # Migrations 001 and 002 predate the journal, so they are recognised by their result.
+  sql "$db" -c "SELECT '001_category_directions.sql' WHERE EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='categories' AND column_name='allow_expense')"
+  sql "$db" -c "SELECT '002_financial_core.sql' WHERE to_regclass('public.legacy_transfer_pairs') IS NOT NULL"
+}
+
+pending_migrations() {
+  local applied file
+  applied=$(applied_migrations "$1")
+  for file in "$SRC_APP"/db/migrations/*.sql; do
+    grep -qxF "$(basename "$file")" <<<"$applied" || basename "$file"
+  done
+}
+
+# Applies every pending migration and the journal rows in one transaction.
+apply_migrations() {
+  local target=$1 names=$2 name
+  {
+    echo 'CREATE TABLE IF NOT EXISTS cfin_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());'
+    for name in $(applied_migrations "$target"); do
+      echo "INSERT INTO cfin_migrations(name) VALUES ('$name') ON CONFLICT DO NOTHING;"
+    done
+    for name in $names; do
+      cat "$SRC_APP/db/migrations/$name"
+      printf "\nINSERT INTO cfin_migrations(name) VALUES ('%s');\n" "$name"
+    done
+  } >"$BACKUP/migration.sql"
+  sql "$target" --single-transaction <"$BACKUP/migration.sql" >>"$LOG" 2>&1
+}
+
+tables() { sql "$1" -c "SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename<>'cfin_migrations' ORDER BY 1"; }
+row_counts() {
+  local table
+  for table in $2; do echo "$table $(sql "$1" -c "SELECT count(*) FROM public.\"$table\"")"; done
+}
+digests() {
+  local table
+  for table in $2; do
+    echo "$table $(sql "$1" -c "SELECT count(*), md5(coalesce(string_agg(t::text, E'\n' ORDER BY t::text), '')) FROM public.\"$table\" t")"
+  done
+}
+
+# "fresh" also rejects restarts, which are expected only in containers that have run for a while.
+healthy() {
+  local api
+  for _ in $(seq 1 30); do
+    api=$(container api) || api=''
+    if [ -n "$api" ] &&
+       [ "$(docker inspect -f '{{.State.Running}}' "$api")" = true ] &&
+       { [ "${1:-}" != fresh ] || [ "$(docker inspect -f '{{.RestartCount}}' "$api")" = 0 ]; } &&
+       [ "$(curl -fsS -m 5 "$WEB/api/health" 2>/dev/null)" = '{"ok":true}' ] &&
+       curl -fsS -m 5 -o /dev/null "$WEB/" 2>/dev/null; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+# web is always recreated after api: its nginx resolves the api address only at start.
+switch_to() {
+  docker tag "$1" cfin-api:latest &&
+  docker tag "$2" cfin-web:latest &&
+  compose up -d --no-build --no-deps --force-recreate api >>"$LOG" 2>&1 &&
+  compose up -d --no-build --no-deps --force-recreate web >>"$LOG" 2>&1
+}
+
+cleanup() {
+  local code=$?
+  trap - EXIT
+  set +e
+  [ -z "$CLONE" ] || docker rm -fv "$CLONE" >/dev/null 2>&1
+  [ -z "$SRC" ] || rm -rf -- "$SRC"
+  if [ "$STAGE" = switching ]; then
+    say 'Release failed. Returning the previous images.'
+    if switch_to "$OLD_API" "$OLD_WEB" && healthy fresh; then
+      say 'ROLLED BACK: the previous version is running.'
+    else
+      say 'ROLLBACK FAILED: CFin needs manual attention on the server.'
+    fi
+    [ -z "$BACKUP" ] || say "Database dump and log: $BACKUP"
+    [ "$code" -ne 0 ] || code=1
+  elif [ "$code" -ne 0 ] && [ -n "$BACKUP" ]; then
+    say "Nothing was switched. Log: $BACKUP"
+  fi
+  exit "$code"
+}
+
+check() {
+  local service id db pending commit found=''
+  fetch_main
+  unpack refs/heads/main
+  say "main: $(git --git-dir="$REPO" rev-parse refs/heads/main)"
+  say "Last release by this tool: $(cat "$STATE/current" 2>/dev/null || echo none)"
+  for service in db api web; do
+    id=$(container "$service")
+    if [ -n "$id" ]; then
+      say "$service: $(docker inspect -f '{{.State.Status}}, image {{.Image}}, created {{.Created}}' "$id")"
+    else
+      say "$service: not running"
+    fi
+  done
+  for commit in $(git --git-dir="$REPO" rev-list refs/heads/main -- server-snapshot); do
+    if git --git-dir="$REPO" show "$commit:server-snapshot/backend/src/index.ts" 2>/dev/null | cmp -s - "$ROOT/backend/src/index.ts" &&
+       git --git-dir="$REPO" show "$commit:server-snapshot/frontend/src/main.tsx" 2>/dev/null | cmp -s - "$ROOT/frontend/src/main.tsx"; then
+      found=$commit
+      break
+    fi
+  done
+  say "Source files on the server match commit: ${found:-none}"
+  if started_from_main_compose; then say 'Containers use docker-compose.yml: yes'; else say 'Containers use docker-compose.yml: NO, release would stop'; fi
+  if compose_matches; then say 'Compose configuration equals main: yes'; else say 'Compose configuration equals main: NO, release would stop'; fi
+  db=$(container db)
+  if [ -n "$db" ]; then
+    pending=$(pending_migrations "$db")
+    say "Pending migrations: ${pending:-none}"
+  fi
+  say "Free disk: $(free_mb) MB; available memory: $(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo) MB"
+  if docker manifest inspect node:22-alpine >/dev/null 2>&1; then say 'Docker Hub: reachable'; else say 'Docker Hub: NOT reachable, images cannot be built'; fi
+  if healthy; then say 'Health: ok'; else say 'Health: FAILED'; fi
+}
+
+free_mb() { df -Pm "$(docker info -f '{{.DockerRootDir}}')" | awk 'NR==2{print $4}'; }
+
+deploy() {
+  local sha=$1 migrate=${2:-} current db pending stamp list before name live_rows copy_rows
+  fetch_main
+  git --git-dir="$REPO" merge-base --is-ancestor "$sha" refs/heads/main 2>/dev/null || die 'the commit is not in main.'
+  current=$(cat "$STATE/current" 2>/dev/null || true)
+  if [ -n "$current" ]; then
+    git --git-dir="$REPO" merge-base --is-ancestor "$current" "$sha" || die 'the commit is older than the running release. Revert it in main instead.'
+  fi
+  unpack "$sha"
+  started_from_main_compose || die 'the running containers were not started from docker-compose.yml.'
+  compose_matches || die 'docker-compose.yml on the server differs from the release.'
+  [ "$(free_mb)" -ge "$MIN_FREE_MB" ] || die 'not enough free disk space.'
+  healthy || die 'CFin is unhealthy before the release.'
+  db=$(container db)
+  pending=$(pending_migrations "$db")
+  if [ -n "$pending" ]; then
+    [ "$migrate" = migrate ] || die "the release needs migrations: ${pending//$'\n'/ }. Start it again with migrations allowed."
+    for name in $pending; do
+      ! grep -qiE '^[[:space:]]*(BEGIN|COMMIT|ROLLBACK)[[:space:]]*;' "$SRC_APP/db/migrations/$name" || die "$name controls its own transaction."
+    done
+  fi
+
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  BACKUP=$ROOT/backups/release-$stamp-${sha:0:8}
+  mkdir -p "$ROOT/backups"
+  mkdir "$BACKUP"
+  LOG=$BACKUP/release.log
+  say "Release $sha"
+
+  say 'Building images'
+  for name in api web; do
+    list=$SRC_APP/backend
+    [ "$name" = api ] || list=$SRC_APP/frontend
+    if ! docker build --pull --label "org.opencontainers.image.revision=$sha" -t "cfin-$name:$sha" "$list" >"$BACKUP/build-$name.log" 2>&1; then
+      tail -n 30 "$BACKUP/build-$name.log" || true
+      die "the $name image was not built."
+    fi
+  done
+
+  OLD_API=$(docker inspect -f '{{.Image}}' "$(container api)")
+  OLD_WEB=$(docker inspect -f '{{.Image}}' "$(container web)")
+  docker tag "$OLD_API" "cfin-api:before-$stamp"
+  docker tag "$OLD_WEB" "cfin-web:before-$stamp"
+
+  STAGE=switching
+  if [ -n "$pending" ]; then
+    say 'Stopping web and api for the migration'
+    compose stop web >>"$LOG" 2>&1
+    compose stop api >>"$LOG" 2>&1
+  fi
+  say 'Dumping the database'
+  docker exec "$db" pg_dump -U cfin -d cfin -Fc >"$BACKUP/cfin.dump" 2>>"$LOG"
+  docker exec -i "$db" pg_restore -l <"$BACKUP/cfin.dump" >/dev/null 2>>"$LOG"
+  (cd "$BACKUP" && sha256sum cfin.dump >cfin.dump.sha256)
+
+  if [ -n "$pending" ]; then
+    say 'Restoring the dump into an isolated copy'
+    CLONE=cfin-rehearsal-$stamp
+    docker run -d --name "$CLONE" --network none --memory 512m \
+      -e POSTGRES_USER=cfin -e POSTGRES_DB=cfin -e POSTGRES_HOST_AUTH_METHOD=trust \
+      "$(docker inspect -f '{{.Image}}' "$db")" >>"$LOG" 2>&1
+    # The first-start bootstrap server listens on the socket only, so probe TCP.
+    for _ in $(seq 1 60); do docker exec "$CLONE" pg_isready -q -h 127.0.0.1 -U cfin && break; sleep 1; done
+    docker exec -i "$CLONE" pg_restore -U cfin -d cfin --exit-on-error --no-owner <"$BACKUP/cfin.dump" >>"$LOG" 2>&1
+    list=$(tables "$db")
+    live_rows=$(digests "$db" "$list")
+    copy_rows=$(digests "$CLONE" "$list")
+    [ -n "$live_rows" ] && [ "$live_rows" = "$copy_rows" ] || die 'the restored copy differs from the database.'
+    before=$(row_counts "$db" "$list")
+    say "Rehearsing migrations on the copy: ${pending//$'\n'/ }"
+    apply_migrations "$CLONE" "$pending" || die 'the migration failed on the copy; the database was not changed.'
+    [ "$(row_counts "$CLONE" "$list")" = "$before" ] || die 'the migration changes row counts on the copy; the database was not changed.'
+    say 'Migrating the database'
+    apply_migrations "$db" "$pending" || die 'the migration failed; check the journal before any retry.'
+    [ "$(row_counts "$db" "$list")" = "$before" ] || die 'row counts changed after the migration.'
+  fi
+
+  say 'Switching api and web'
+  switch_to "cfin-api:$sha" "cfin-web:$sha" || die 'the containers did not start.'
+  healthy fresh || die 'the new version did not pass the health check.'
+  STAGE=released
+  printf '%s\n' "$sha" >"$STATE/current"
+
+  # /srv/cfin stays the readable source of what is running.
+  for name in backend frontend db; do
+    if [ -d "$ROOT/$name" ]; then cp -a "$ROOT/$name" "$BACKUP/source-$name"; fi
+    cp -R --no-preserve=mode,ownership "$SRC_APP/$name" "$ROOT/"
+  done
+  chmod -R u=rwX,go=rX "$ROOT/db"
+  say "RELEASED $sha. Dump and previous sources: $BACKUP"
+}
+
+[ "$(id -u)" -eq 0 ] || { echo 'Run as root.'; exit 1; }
+case "$#:${1:-}" in
+  1:check) ;;
+  2:deploy | 3:deploy)
+    [[ $2 =~ ^[0-9a-f]{40}$ ]] || { echo 'Expected a full commit SHA.'; exit 2; }
+    [[ ${3:-migrate} == migrate ]] || { echo 'Unknown option.'; exit 2; }
+    ;;
+  *) echo 'Usage: cfin-deploy check | deploy <sha> [migrate]'; exit 2 ;;
+esac
+mkdir -p "$STATE"
+exec 9>"$STATE/lock"
+flock -n 9 || { echo 'Another run is in progress.'; exit 1; }
+trap '' HUP PIPE   # losing the SSH connection must not interrupt a release halfway
+trap cleanup EXIT
+"$@"
