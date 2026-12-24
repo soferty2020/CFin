@@ -66,6 +66,8 @@ Production environment file: /srv/cfin/.env
 
 Known variable names include DB_PASSWORD, ADMIN_LOGIN, ADMIN_PASSWORD, and APP_ORIGIN. Never commit or print secret values.
 
+`ADMIN_LOGIN` and `ADMIN_PASSWORD` only create the first administrator. Changing `ADMIN_PASSWORD` later does not change an existing password: use «Сменить пароль» in the application, which also ends all other sessions.
+
 Because production is now served at https://cfin.calypsoia.ru/, Origin enforcement and reverse-proxy configuration must remain consistent with that endpoint.
 
 ## Database
