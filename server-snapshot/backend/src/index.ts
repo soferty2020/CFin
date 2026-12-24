@@ -16,9 +16,13 @@ app.post('/api/auth/login',async(req,res,next)=>{try{const {login,password}=req.
 app.post('/api/auth/logout',auth,async(req,res,next)=>{try{const token=/cfin_session=([^;]+)/.exec(req.headers.cookie||'')?.[1];if(token)await pool.query('DELETE FROM sessions WHERE token_hash=$1',[hash(token)]);res.setHeader('Set-Cookie','cfin_session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0');res.json({ok:true});}catch(e){next(e)}});
 app.get('/api/auth/me',auth,async(req,res)=>res.json({id:(req as Authed).userId,role:(req as Authed).role}));
 const uuid=(x:unknown)=>typeof x==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(x);
-const validDate=(x:unknown)=>typeof x==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(x)&&!Number.isNaN(Date.parse(x))&&new Date(x+'T00:00:00Z').toISOString().slice(0,10)===x;
+const isoDate=(x:unknown):x is string=>typeof x==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(x)&&!Number.isNaN(Date.parse(x))&&new Date(x+'T00:00:00Z').toISOString().slice(0,10)===x;
+// Written dates are bounded: a typo in the year would otherwise make daily balances unavailable.
+const MIN_DATE='2020-01-01',maxDate=()=>`${Number(businessDate().slice(0,4))+5}-12-31`;
+const validDate=(x:unknown)=>isoDate(x)&&x>=MIN_DATE&&x<=maxDate();
 const validAmount=(x:unknown)=>typeof x==='string'&&/^\d{1,16}(\.\d{1,2})?$/.test(x)&&Number(x)>0;
 const safeName=(x:unknown)=>typeof x==='string'&&x.trim().length>0&&x.trim().length<=120;
+const foreignKeyError=(error:unknown)=>error instanceof Error&&'code' in error&&error.code==='23503';
 const directionError=(error:unknown)=>error instanceof Error && 'constraint' in error &&
   (error.constraint==='entries_category_direction_check' || error.constraint==='categories_entries_direction_check');
 app.get('/api/categories',auth,async(_req,res,next)=>{try{const [g,s,c]=await Promise.all([pool.query('SELECT * FROM groups ORDER BY sort_order,name'),pool.query('SELECT * FROM subgroups ORDER BY sort_order,name'),pool.query('SELECT * FROM categories ORDER BY sort_order,name')]);res.json({groups:g.rows,subgroups:s.rows,categories:c.rows});}catch(e){next(e)}});
@@ -139,13 +143,13 @@ app.delete('/api/categories/:kind/:id', auth, async (req, res, next) => {
   }
 });
 
-app.get('/api/entries',auth,async(req,res,next)=>{try{const {date,categoryId,direction}=req.query;if(!validDate(date)||!uuid(categoryId)||!['income','expense'].includes(String(direction))){res.status(400).json({error:'Некорректная ячейка'});return;}const {rows}=await pool.query('SELECT id,category_id,entry_date::text,direction,amount::text,account_id FROM entries WHERE entry_date=$1 AND category_id=$2 AND direction=$3 ORDER BY created_at,id',[date,categoryId,direction]);res.json(rows);}catch(e){next(e)}});
+app.get('/api/entries',auth,async(req,res,next)=>{try{const {date,categoryId,direction}=req.query;if(!isoDate(date)||!uuid(categoryId)||!['income','expense'].includes(String(direction))){res.status(400).json({error:'Некорректная ячейка'});return;}const {rows}=await pool.query('SELECT id,category_id,entry_date::text,direction,amount::text,account_id FROM entries WHERE entry_date=$1 AND category_id=$2 AND direction=$3 ORDER BY created_at,id',[date,categoryId,direction]);res.json(rows);}catch(e){next(e)}});
 // Only a new, explicit account assignment can establish automatic operating provenance.
 // Editing a legacy/unreviewed entry cannot certify it; manual decisions are never overwritten.
 app.post('/api/entries',auth,async(req,res,next)=>{
   const {entryDate,categoryId,direction,amount,accountId}=req.body||{};
   if(!validDate(entryDate)||!uuid(categoryId)||!['income','expense'].includes(direction)||!validAmount(amount)){
-    res.status(400).json({error:'Проверьте дату, статью, направление и сумму'});return;
+    res.status(400).json({error:'Проверьте дату (с 2020 года, не далее 5 лет вперёд), статью, направление и сумму'});return;
   }
   // Legacy clients omit the account; their write must remain unreviewed.
   const acc=uuid(accountId)?accountId:null;
@@ -162,7 +166,7 @@ app.post('/api/entries',auth,async(req,res,next)=>{
 app.patch('/api/entries/:id',auth,async(req,res,next)=>{
   const {entryDate,categoryId,direction,amount,accountId}=req.body||{};
   if(!uuid(req.params.id)||!validDate(entryDate)||!uuid(categoryId)||!['income','expense'].includes(direction)||!validAmount(amount)){
-    res.status(400).json({error:'Некорректные данные'});return;
+    res.status(400).json({error:'Проверьте дату (с 2020 года, не далее 5 лет вперёд), статью, направление и сумму'});return;
   }
   const acc=uuid(accountId)?accountId:null;
   let client:pg.PoolClient;try{client=await pool.connect()}catch(e){next(e);return}
@@ -189,9 +193,9 @@ app.patch('/api/entries/:id',auth,async(req,res,next)=>{
 app.delete('/api/entries/:id',auth,async(req,res,next)=>{try{if(!uuid(req.params.id)){res.status(400).json({error:'Некорректный идентификатор'});return;}const r=await pool.query('DELETE FROM entries WHERE id=$1',[req.params.id]);res.status(r.rowCount?204:404).end();}catch(e){next(e)}});
 app.get('/api/calendar',auth,async(req,res,next)=>{try{const month=String(req.query.month||'');if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)){res.status(400).json({error:'Формат месяца: ГГГГ-ММ'});return;}const {rows}=await pool.query("SELECT category_id,entry_date::text AS date,direction,sum(amount)::text AS amount,count(*)::int AS count FROM entries WHERE entry_date >= $1::date AND entry_date < ($1::date + interval '1 month') GROUP BY category_id,entry_date,direction ORDER BY entry_date",[month+'-01']);res.json({month,cells:rows});}catch(e){next(e)}});
 app.get('/api/accounts',auth,async(_req,res,next)=>{try{const {rows}=await pool.query('SELECT id,name,kind,opening_balance::text,is_active,sort_order FROM accounts ORDER BY sort_order,name');res.json(rows);}catch(e){next(e)}});
-app.post('/api/accounts',auth,async(req,res,next)=>{try{const {name,kind,openingBalance}=req.body;if(!safeName(name)||!['bank','cash'].includes(kind)){res.status(400).json({error:'Укажите название и тип счёта (bank или cash)'});return;}const ob=typeof openingBalance==='string'&&/^\d{1,16}(\.\d{1,2})?$/.test(openingBalance)?openingBalance:'0';const {rows}=await pool.query('INSERT INTO accounts(id,name,kind,opening_balance,sort_order) VALUES($1,$2,$3,$4,0) RETURNING id,name,kind,opening_balance::text,is_active,sort_order',[randomUUID(),name.trim(),kind,ob]);res.status(201).json(rows[0]);}catch(e){next(e)}});
-app.patch('/api/accounts/:id',auth,async(req,res,next)=>{try{const {name,kind,openingBalance,isActive}=req.body;if(!uuid(req.params.id)){res.status(400).json({error:'Некорректный идентификатор'});return;}const sets:string[]=[];const args:unknown[]=[];let i=1;if(safeName(name)){sets.push(`name=$${i++}`);args.push(name.trim());}if(['bank','cash'].includes(kind)){sets.push(`kind=$${i++}`);args.push(kind);}if(typeof openingBalance==='string'&&/^\d{1,16}(\.\d{1,2})?$/.test(openingBalance)){sets.push(`opening_balance=$${i++}`);args.push(openingBalance);}if(typeof isActive==='boolean'){sets.push(`is_active=$${i++}`);args.push(isActive);}if(!sets.length){res.status(400).json({error:'Нет данных для обновления'});return;}args.push(req.params.id);const {rows}=await pool.query(`UPDATE accounts SET ${sets.join(',')} WHERE id=$${i} RETURNING id,name,kind,opening_balance::text,is_active,sort_order`,args);if(!rows.length){res.status(404).json({error:'Счёт не найден'});return;}res.json(rows[0]);}catch(e){next(e)}});
-app.delete('/api/accounts/:id',auth,async(req,res,next)=>{try{if(!uuid(req.params.id)){res.status(400).json({error:'Некорректный идентификатор'});return;}const r=await pool.query('DELETE FROM accounts WHERE id=$1',[req.params.id]);res.status(r.rowCount?204:404).end();}catch(e){next(e)}});
+app.post('/api/accounts',auth,async(req,res,next)=>{try{const {name,kind,openingBalance}=req.body;if(!safeName(name)||!['bank','cash'].includes(kind)){res.status(400).json({error:'Укажите название и тип счёта (bank или cash)'});return;}if(openingBalance!==undefined&&!signedMoney(openingBalance)){res.status(400).json({error:'Некорректный начальный остаток'});return;}const ob=openingBalance??'0';const {rows}=await pool.query('INSERT INTO accounts(id,name,kind,opening_balance,sort_order) VALUES($1,$2,$3,$4,0) RETURNING id,name,kind,opening_balance::text,is_active,sort_order',[randomUUID(),name.trim(),kind,ob]);res.status(201).json(rows[0]);}catch(e){next(e)}});
+app.patch('/api/accounts/:id',auth,async(req,res,next)=>{try{const {name,kind,openingBalance,isActive}=req.body;if(!uuid(req.params.id)){res.status(400).json({error:'Некорректный идентификатор'});return;}if(openingBalance!==undefined&&!signedMoney(openingBalance)){res.status(400).json({error:'Некорректный начальный остаток'});return;}const sets:string[]=[];const args:unknown[]=[];let i=1;if(safeName(name)){sets.push(`name=$${i++}`);args.push(name.trim());}if(['bank','cash'].includes(kind)){sets.push(`kind=$${i++}`);args.push(kind);}if(openingBalance!==undefined){sets.push(`opening_balance=$${i++}`);args.push(openingBalance);}if(typeof isActive==='boolean'){sets.push(`is_active=$${i++}`);args.push(isActive);}if(!sets.length){res.status(400).json({error:'Нет данных для обновления'});return;}args.push(req.params.id);const {rows}=await pool.query(`UPDATE accounts SET ${sets.join(',')} WHERE id=$${i} RETURNING id,name,kind,opening_balance::text,is_active,sort_order`,args);if(!rows.length){res.status(404).json({error:'Счёт не найден'});return;}res.json(rows[0]);}catch(e){next(e)}});
+app.delete('/api/accounts/:id',auth,async(req,res,next)=>{try{if(!uuid(req.params.id)){res.status(400).json({error:'Некорректный идентификатор'});return;}const r=await pool.query('DELETE FROM accounts WHERE id=$1',[req.params.id]);res.status(r.rowCount?204:404).end();}catch(e){if(foreignKeyError(e)){res.status(409).json({error:'Нельзя удалить счёт: с ним связаны операции, переводы или начальные остатки.'});return;}next(e)}});
 
 app.get('/api/balances',auth,async(_req,res,next)=>{try{const {rows}=await pool.query('SELECT a.id,a.name,a.kind,a.opening_balance::text,a.is_active,COALESCE(SUM(CASE WHEN e.direction=\'income\' THEN e.amount WHEN e.direction=\'expense\' THEN -e.amount END),0)::text AS balance FROM accounts a LEFT JOIN entries e ON e.account_id=a.id GROUP BY a.id ORDER BY a.sort_order,a.name');const total=rows.reduce((s:number,r:any)=>s+Number(r.balance),0);res.json({accounts:rows,total:total.toFixed(2)});}catch(e){next(e)}});
 
@@ -265,7 +269,7 @@ app.get('/api/daily-balances',auth,async(req,res,next)=>{
     }
     const startDates=[month+'-01',yesterday,...baselines.map((b:any)=>b.effective_date),...entries.map((e:any)=>e.entry_date),...transfersResult.rows.map((t:any)=>t.transfer_date)].filter((d:string)=>d<=until);
     const start=startDates.sort()[0]||month+'-01';
-    if(start<'1900-01-01'||Date.parse(until+'T00:00:00Z')-Date.parse(start+'T00:00:00Z')>3660*86400000){await client.query('ROLLBACK');res.status(413).json({error:'Диапазон истории превышает десять лет'});return;}
+    if(start<'1900-01-01'||Date.parse(until+'T00:00:00Z')-Date.parse(start+'T00:00:00Z')>3660*86400000){await client.query('ROLLBACK');res.status(413).json({error:`Диапазон истории превышает десять лет: самая ранняя дата ${start}`});return;}
     const balanceByAccount=new Map<string,bigint>(),unknown=new Map<string,Set<string>>(),daily:any[]=[],hadMovement=new Set<string>();
     const unresolved=new Set<string>();
     let current:any=null,todaySnapshot:any=null,todayMovement:string|null=null;
@@ -315,7 +319,7 @@ app.get('/api/daily-balances',auth,async(req,res,next)=>{
 });
 
 app.put('/api/account-baselines/:accountId/:date',auth,async(req,res,next)=>{
-  if(!uuid(req.params.accountId)||!validDate(req.params.date)||!signedMoney(req.body?.amount)||typeof req.body?.reason!=='string'||!req.body.reason.trim()||req.body.reason.trim().length>500||typeof req.body.firstActivation!=='boolean'||typeof req.body.reconciled!=='boolean'||!Number.isInteger(req.body.revision)||req.body.revision<0){res.status(400).json({error:'Проверьте дату, сумму, основание и версию'});return;}
+  if(!uuid(req.params.accountId)||!validDate(req.params.date)||!signedMoney(req.body?.amount)||typeof req.body?.reason!=='string'||!req.body.reason.trim()||req.body.reason.trim().length>500||typeof req.body.firstActivation!=='boolean'||typeof req.body.reconciled!=='boolean'||!Number.isInteger(req.body.revision)||req.body.revision<0){res.status(400).json({error:'Проверьте дату (с 2020 года, не далее 5 лет вперёд), сумму, основание и версию'});return;}
   try{
     const args=[req.params.accountId,req.params.date,req.body.amount,req.body.firstActivation,req.body.reason.trim(),req.body.reconciled,(req as Authed).userId,req.body.revision];
     const {rows}=await pool.query(`INSERT INTO account_baselines(account_id,effective_date,amount,first_activation,reason,reconciled,attested_by)
@@ -329,13 +333,13 @@ app.get('/api/account-baselines',auth,async(_req,res,next)=>{try{const {rows}=aw
 app.post('/api/financial-inventory/attest',auth,async(req,res,next)=>{if(req.body?.confirmed!==true){res.status(400).json({error:'Подтвердите полный перечень счетов'});return}try{const {rows}=await pool.query('SELECT id FROM accounts ORDER BY id');if(!rows.length){res.status(409).json({error:'Нет счетов для проверки'});return}const rosterHash=hash(rows.map((r:any)=>r.id).join('|'));await pool.query('INSERT INTO financial_inventory(id,roster_hash,attested_by) VALUES(true,$1,$2) ON CONFLICT(id) DO UPDATE SET roster_hash=$1,attested_by=$2,attested_at=now()',[rosterHash,(req as Authed).userId]);res.json({attested:true})}catch(e){next(e)}});
 app.post('/api/transfers',auth,async(req,res,next)=>{
   const {date,sourceAccountId,targetAccountId,amount}=req.body||{};
-  if(!validDate(date)||!uuid(sourceAccountId)||!uuid(targetAccountId)||sourceAccountId===targetAccountId||!validAmount(amount)){res.status(400).json({error:'Укажите дату, разные счета и положительную сумму'});return}
+  if(!validDate(date)||!uuid(sourceAccountId)||!uuid(targetAccountId)||sourceAccountId===targetAccountId||!validAmount(amount)){res.status(400).json({error:'Укажите дату (с 2020 года, не далее 5 лет вперёд), разные счета и положительную сумму'});return}
   try{const {rows}=await pool.query(`INSERT INTO internal_transfers(id,transfer_date,source_account_id,target_account_id,amount,created_by)
     VALUES($1,$2,$3,$4,$5,$6) RETURNING id,transfer_date::text,source_account_id,target_account_id,amount::text`,[randomUUID(),date,sourceAccountId,targetAccountId,amount,(req as Authed).userId]);res.status(201).json(rows[0])}catch(e){next(e)}
 });
 app.patch('/api/transfers/:id',auth,async(req,res,next)=>{
   const {date,sourceAccountId,targetAccountId,amount}=req.body||{};
-  if(!uuid(req.params.id)||!validDate(date)||!uuid(sourceAccountId)||!uuid(targetAccountId)||sourceAccountId===targetAccountId||!validAmount(amount)){res.status(400).json({error:'Укажите дату, разные счета и положительную сумму'});return}
+  if(!uuid(req.params.id)||!validDate(date)||!uuid(sourceAccountId)||!uuid(targetAccountId)||sourceAccountId===targetAccountId||!validAmount(amount)){res.status(400).json({error:'Укажите дату (с 2020 года, не далее 5 лет вперёд), разные счета и положительную сумму'});return}
   try{const {rows}=await pool.query(`UPDATE internal_transfers SET transfer_date=$1,source_account_id=$2,target_account_id=$3,amount=$4 WHERE id=$5
     RETURNING id,transfer_date::text,source_account_id,target_account_id,amount::text`,[date,sourceAccountId,targetAccountId,amount,req.params.id]);if(!rows.length){res.status(404).json({error:'Перевод не найден'});return}res.json(rows[0])}catch(e){next(e)}
 });
@@ -378,5 +382,7 @@ app.delete('/api/legacy-transfers/:id',auth,async(req,res,next)=>{
     await client.query('COMMIT');res.status(204).end();
   }catch(e){await client.query('ROLLBACK').catch(()=>{});next(e)}finally{client.release()}
 });
-app.use((err:unknown,_req:Request,res:Response,_next:NextFunction)=>{if(err instanceof Error&&'constraint' in err&&err.constraint==='linked_transfer_entry_guard'){res.status(409).json({error:'Сначала отмените связь проверенного перевода'});return}if(err instanceof Error&&'constraint' in err&&['account_baseline_order_guard','account_first_activation_unique'].includes(String(err.constraint))){res.status(409).json({error:'Первая активация должна предшествовать остальным остаткам по счёту'});return}console.error(err);res.status(500).json({error:'Ошибка сервера'});});
+app.use((err:unknown,_req:Request,res:Response,_next:NextFunction)=>{if(err instanceof Error&&'constraint' in err&&err.constraint==='linked_transfer_entry_guard'){res.status(409).json({error:'Сначала отмените связь проверенного перевода'});return}if(err instanceof Error&&'constraint' in err&&['account_baseline_order_guard','account_first_activation_unique'].includes(String(err.constraint))){res.status(409).json({error:'Первая активация должна предшествовать остальным остаткам по счёту'});return}
+  if(foreignKeyError(err)){res.status(400).json({error:'Связанный элемент не найден'});return}
+  console.error(err);res.status(500).json({error:'Ошибка сервера'});});
 bootstrap().then(()=>app.listen(3000,'0.0.0.0',()=>console.log('CFin API ready'))).catch(e=>{console.error(e);process.exit(1)});
